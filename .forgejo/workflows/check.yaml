@@ -1,0 +1,164 @@
+name: Check
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+      - mq/main
+  workflow_dispatch:
+
+concurrency:
+  group: typst-layout-lint-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/mq/main' }}
+
+jobs:
+  plan:
+    name: Plan & Public Hygiene
+    runs-on: ci-kata
+    outputs:
+      registry: ${{ steps.endpoints.outputs.registry }}
+      ci_kit_url: ${{ steps.endpoints.outputs.ci_kit_url }}
+      tree_sha: ${{ steps.verified_tree.outputs.tree_sha }}
+      skip_check: ${{ steps.verified_tree.outputs.skip_check }}
+    steps:
+      - name: Resolve CI endpoints
+        id: endpoints
+        env:
+          CI_KIT_URL_OVERRIDE: ${{ vars.CI_KIT_URL || '' }}
+        run: |
+          set -eu
+          host="${GITHUB_SERVER_URL#*://}"
+          host="${host%%/*}"
+          host="${host%%:*}"
+          ci_kit_url="${CI_KIT_URL_OVERRIDE:-https://pkg.${host#*.}/ops/ci-kit}"
+          ci_kit_url="${ci_kit_url%/}"
+          echo "registry=${host}" >> "$GITHUB_OUTPUT"
+          echo "ci_kit_url=${ci_kit_url}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: ${{ steps.endpoints.outputs.ci_kit_url }}/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+          fetch_depth: "1"
+
+      - name: Check public repository hygiene
+        run: bash scripts/check-public-hygiene.sh
+
+      - name: Plan verified-tree reuse
+        id: verified_tree
+        env:
+          REPO_TOKEN: ${{ github.token }}
+          CI_CACHE_URL: ${{ vars.CI_CACHE_URL || '' }}
+        run: |
+          set -eu
+          if [ -n "$CI_CACHE_URL" ] && command -v ci-kit >/dev/null 2>&1; then
+            exec ci-kit verified-tree plan \
+              --token "$REPO_TOKEN" \
+              --ci-cache-url "$CI_CACHE_URL"
+          fi
+          echo "tree_sha=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          echo "skip_check=false" >> "$GITHUB_OUTPUT"
+
+  secrets:
+    name: Secrets
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true'
+    runs-on: ci-kata
+    container:
+      image: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    steps:
+      - name: Scan for secrets
+        uses: ${{ needs.plan.outputs.ci_kit_url }}/actions/secrets-scan@v1
+        with:
+          token: ${{ github.token }}
+
+  repo-check:
+    name: Repo Check
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true'
+    runs-on: ci-kata
+    container:
+      image: ${{ needs.plan.outputs.registry }}/ops/release-tools:1.6.4@sha256:d56860e49f9f502325856a655335626436468c11074a52f5caff40ba42948a62
+    steps:
+      - name: Run repository compliance checks
+        uses: ${{ needs.plan.outputs.ci_kit_url }}/actions/repo-check@v1
+        with:
+          token: ${{ github.token }}
+
+  rust-check:
+    name: Rust Check (Linux)
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true'
+    runs-on: ci-kata-large
+    container:
+      image: ${{ needs.plan.outputs.registry }}/ops/rust-ci:1.6.4@sha256:91472d72a626aec314220facd4419b1c7056ccd2d2c8bd72324064e8f7da0451
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_HOME: /tmp/cargo
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout repository
+        uses: ${{ needs.plan.outputs.ci_kit_url }}/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Run rustfmt, cargo-deny, clippy, nextest, and package check
+        env:
+          CI_CACHE_URL: ${{ vars.CI_CACHE_URL || '' }}
+        run: |
+          set -eu
+          mkdir -p "$CARGO_HOME"
+          cargo_hit="0"
+          if [ -n "$CI_CACHE_URL" ]; then
+            export RUSTC_WRAPPER=/opt/rust-ci/bin/sccache
+            export SCCACHE_WEBDAV_ENDPOINT="${CI_CACHE_URL%/}/sccache"
+            export SCCACHE_WEBDAV_DISABLE_CREATE_DIR="true"
+            lock_key="$(sha256sum Cargo.lock | cut -c1-16)"
+            if curl -fsS --max-time 15 "${CI_CACHE_URL%/}/cargo-home/${lock_key}.tar.zst" | tar --zstd -xf - -C "$CARGO_HOME" 2>/dev/null; then
+              cargo_hit="1"
+            fi
+            sccache --zero-stats || true
+          fi
+
+          cargo fmt --all --check
+          cargo deny check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo-nextest nextest run --locked
+          cargo package --locked --list --allow-dirty >/dev/null
+
+          if [ -n "$CI_CACHE_URL" ]; then
+            sccache --show-stats || true
+            if [ "$cargo_hit" = "0" ]; then
+              tar --zstd -cf /tmp/cargo-home.tar.zst -C "$CARGO_HOME" registry 2>/dev/null \
+                && curl -fsS --max-time 30 -T /tmp/cargo-home.tar.zst "${CI_CACHE_URL%/}/cargo-home/${lock_key}.tar.zst" >/dev/null 2>&1 || true
+              rm -f /tmp/cargo-home.tar.zst
+            fi
+          fi
+
+  check:
+    name: Check
+    needs: [plan, secrets, repo-check, rust-check]
+    if: always() && needs.plan.result == 'success' && (needs.secrets.result == 'success' || needs.secrets.result == 'skipped') && (needs.repo-check.result == 'success' || needs.repo-check.result == 'skipped') && (needs.rust-check.result == 'success' || needs.rust-check.result == 'skipped')
+    runs-on: ci-kata
+    steps:
+      - name: Record verified tree hint
+        env:
+          CI_CACHE_URL: ${{ vars.CI_CACHE_URL || '' }}
+          TREE_SHA: ${{ needs.plan.outputs.tree_sha }}
+          SKIP_CHECK: ${{ needs.plan.outputs.skip_check }}
+        run: |
+          set -eu
+          if [ -n "$CI_CACHE_URL" ] && [ "$SKIP_CHECK" != "true" ] && command -v ci-kit >/dev/null 2>&1; then
+            ci-kit verified-tree record \
+              --tree-sha "$TREE_SHA" \
+              --ci-cache-url "$CI_CACHE_URL" \
+              --label "All typst-layout-lint checks passed"
+          else
+            echo "All typst-layout-lint checks passed (tree=${TREE_SHA})"
+          fi

@@ -1,0 +1,315 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing SemVer tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: typst-layout-lint-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Release
+    runs-on: ci-kata
+    outputs:
+      registry: ${{ steps.endpoints.outputs.registry }}
+      ci_kit_url: ${{ steps.endpoints.outputs.ci_kit_url }}
+      ci_kit_raw_url: ${{ steps.endpoints.outputs.ci_kit_raw_url }}
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Resolve CI endpoints
+        id: endpoints
+        env:
+          CI_KIT_URL_OVERRIDE: ${{ vars.CI_KIT_URL || '' }}
+        run: |
+          set -eu
+          host="${GITHUB_SERVER_URL#*://}"
+          host="${host%%/*}"
+          host="${host%%:*}"
+          ci_kit_url="${CI_KIT_URL_OVERRIDE:-https://pkg.${host#*.}/ops/ci-kit}"
+          ci_kit_url="${ci_kit_url%/}"
+          echo "registry=${host}" >> "$GITHUB_OUTPUT"
+          echo "ci_kit_url=${ci_kit_url}" >> "$GITHUB_OUTPUT"
+          echo "ci_kit_raw_url=${ci_kit_url}/raw/branch/main" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: ${{ steps.endpoints.outputs.ci_kit_url }}/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+          fetch_depth: "1"
+
+      - name: Verify public hygiene and Cargo.toml version match
+        id: release
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO_TOKEN: ${{ github.token }}
+          CI_KIT_RAW_URL: ${{ steps.endpoints.outputs.ci_kit_raw_url }}
+        run: |
+          set -eu
+          bash scripts/check-public-hygiene.sh
+          tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          case "$tag" in
+            v*) ;;
+            *) echo "Invalid release tag '${tag}' (expected v*)" >&2; exit 1 ;;
+          esac
+          version="${tag#v}"
+          cargo_version="$(awk '
+            /^\[package\]/ { in_pkg=1; next }
+            /^\[/ { in_pkg=0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "", $0)
+              print $0
+              exit
+            }
+          ' Cargo.toml)"
+          if [ "$cargo_version" != "$version" ]; then
+            echo "Cargo.toml version (${cargo_version}) does not match tag (${tag})" >&2
+            exit 1
+          fi
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/forgejo-release-asset.sh" -o /tmp/forgejo-release-asset.sh
+          bash /tmp/forgejo-release-asset.sh ensure "$tag" "typst-layout-lint ${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux (amd64 & arm64 static musl)
+    needs: [prepare]
+    runs-on: ci-kata-large
+    container:
+      image: ${{ needs.prepare.outputs.registry }}/ops/rust-ci:1.6.4@sha256:91472d72a626aec314220facd4419b1c7056ccd2d2c8bd72324064e8f7da0451
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_HOME: /tmp/cargo
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - name: Checkout repository
+        uses: ${{ needs.prepare.outputs.ci_kit_url }}/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Cross-compile static Linux musl binaries and upload archives
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CI_KIT_RAW_URL: ${{ needs.prepare.outputs.ci_kit_raw_url }}
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$CARGO_HOME" dist /tmp/work
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/cargo-build-musl.sh" -o /tmp/work/cargo-build-musl.sh
+          bash /tmp/work/cargo-build-musl.sh \
+            --arch x86_64 \
+            --arch aarch64 \
+            --install-zig \
+            --rustup-add \
+            -- --locked --release
+
+          ./target/x86_64-unknown-linux-musl/release/typst-layout-lint --version
+
+          for pair in "x86_64-unknown-linux-musl:amd64" "aarch64-unknown-linux-musl:arm64"; do
+            target="${pair%%:*}"
+            arch="${pair#*:}"
+            stage="/tmp/work/stage-${arch}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            install -m 0755 "target/${target}/release/typst-layout-lint" "${stage}/typst-layout-lint"
+            tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+              -C "$stage" -czf "dist/typst-layout-lint-${VERSION}-linux-${arch}.tar.gz" typst-layout-lint
+          done
+
+          ls -lh dist/
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/forgejo-release-asset.sh" -o /tmp/work/forgejo-release-asset.sh
+          bash /tmp/work/forgejo-release-asset.sh upload "$TAG" dist/typst-layout-lint-*.tar.gz
+
+  build-macos:
+    name: Build, Sign & Notarize macOS (arm64 & amd64)
+    needs: [prepare]
+    runs-on: macos-arm64
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - name: Checkout repository
+        uses: ${{ needs.prepare.outputs.ci_kit_url }}/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Build, Developer ID-sign, notarize, and upload macOS archives
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CI_KIT_RAW_URL: ${{ needs.prepare.outputs.ci_kit_raw_url }}
+          REPO_TOKEN: ${{ github.token }}
+          APPLE_CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_B64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGN_IDENTITY_APP: ${{ secrets.APPLE_SIGN_IDENTITY_APP }}
+          APPLE_NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/share/mise/shims:$HOME/.cargo/bin:/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          ./target/aarch64-apple-darwin/release/typst-layout-lint --version
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p dist
+
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/macos-sign-cli.sh" -o "$work/macos-sign-cli.sh"
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/macos-sign-apple.sh" -o "$work/macos-sign-apple.sh"
+          sign_args=()
+          case "$VERSION" in
+            *-*) sign_args+=(--allow-adhoc) ;;
+          esac
+          bash "$work/macos-sign-cli.sh" \
+            --binary typst-layout-lint \
+            --version "$VERSION" \
+            --out-dir dist \
+            --identifier "de.convexio.typst-layout-lint" \
+            --arm64 target/aarch64-apple-darwin/release/typst-layout-lint \
+            --amd64 target/x86_64-apple-darwin/release/typst-layout-lint \
+            "${sign_args[@]+"${sign_args[@]}"}"
+
+          ls -lh dist/
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/forgejo-release-asset.sh" -o "$work/forgejo-release-asset.sh"
+          bash "$work/forgejo-release-asset.sh" upload "$TAG" dist/typst-layout-lint-*.tar.gz
+
+  publish:
+    name: Publish SHA256SUMS, GitHub Release & Homebrew Tap
+    needs: [prepare, build-linux, build-macos]
+    runs-on: ci-kata
+    container:
+      image: ${{ needs.prepare.outputs.registry }}/ops/release-tools:1.6.4@sha256:d56860e49f9f502325856a655335626436468c11074a52f5caff40ba42948a62
+    steps:
+      - name: Checkout repository
+        uses: ${{ needs.prepare.outputs.ci_kit_url }}/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Generate SHA256SUMS, mirror to GitHub Release, and update Homebrew tap
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CI_KIT_RAW_URL: ${{ needs.prepare.outputs.ci_kit_raw_url }}
+          REPO_TOKEN: ${{ github.token }}
+          GITHUB_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          HOMEBREW_TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_TAP_SSH_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/forgejo-release-asset.sh" -o "$work/forgejo-release-asset.sh"
+          bash "$work/forgejo-release-asset.sh" download "$TAG" "$work/dist" \
+            "typst-layout-lint-${VERSION}-linux-amd64.tar.gz" \
+            "typst-layout-lint-${VERSION}-linux-arm64.tar.gz" \
+            "typst-layout-lint-${VERSION}-darwin-arm64.tar.gz" \
+            "typst-layout-lint-${VERSION}-darwin-amd64.tar.gz"
+
+          (
+            cd "$work/dist"
+            sha256sum typst-layout-lint-*.tar.gz > SHA256SUMS
+          )
+          cat "$work/dist/SHA256SUMS"
+          bash "$work/forgejo-release-asset.sh" upload "$TAG" "$work/dist/SHA256SUMS"
+
+          if [ -z "${GITHUB_RELEASE_TOKEN:-}" ]; then
+            echo "GH_RELEASE_TOKEN not configured; Forgejo Release published, skipping GitHub Release & Homebrew tap update."
+            exit 0
+          fi
+
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/github-release-upload.sh" -o "$work/github-release-upload.sh"
+          bash "$work/github-release-upload.sh" \
+            --repo convexio/typst-layout-lint \
+            --tag "$TAG" \
+            --title "typst-layout-lint ${TAG}" \
+            "$work/dist/typst-layout-lint-${VERSION}-linux-amd64.tar.gz" \
+            "$work/dist/typst-layout-lint-${VERSION}-linux-arm64.tar.gz" \
+            "$work/dist/typst-layout-lint-${VERSION}-darwin-arm64.tar.gz" \
+            "$work/dist/typst-layout-lint-${VERSION}-darwin-amd64.tar.gz" \
+            "$work/dist/SHA256SUMS"
+
+          case "$VERSION" in
+            *-*)
+              echo "Skipping Homebrew tap update for pre-release ${VERSION}."
+              ;;
+            *)
+              curl -fsSL "${CI_KIT_RAW_URL}/scripts/update-homebrew-tap.sh" -o "$work/update-homebrew-tap.sh"
+              bash "$work/update-homebrew-tap.sh" \
+                --name typst-layout-lint \
+                --binary typst-layout-lint \
+                --version "$VERSION" \
+                --sha256sums "$work/dist/SHA256SUMS" \
+                --base-url "https://github.com/convexio/typst-layout-lint/releases/download/${TAG}" \
+                --desc "Post-layout static/geometric linter for Typst PagedDocument frames" \
+                --homepage "https://github.com/convexio/typst-layout-lint" \
+                --license "Apache-2.0" \
+                --no-cask \
+                --require-darwin \
+                --require-linux \
+                --git-name "Convexio CI" \
+                --git-email "ci@convexio.de"
+              ;;
+          esac
+
+      - name: Announce release
+        if: ${{ !contains(needs.prepare.outputs.version, '-') }}
+        uses: ${{ needs.prepare.outputs.ci_kit_url }}/actions/announce-release@v1
+        with:
+          product: typst-layout-lint
+          version: ${{ needs.prepare.outputs.version }}
+          webhook_url: ${{ secrets.MATTERMOST_RELEASES_WEBHOOK_URL }}
+          release_url: https://github.com/convexio/typst-layout-lint/releases/tag/${{ needs.prepare.outputs.tag }}
+
+  publish-crates-io:
+    name: Publish to crates.io
+    needs: [prepare, publish]
+    if: ${{ !contains(needs.prepare.outputs.version, '-') }}
+    runs-on: ci-kata-large
+    container:
+      image: ${{ needs.prepare.outputs.registry }}/ops/rust-ci:1.6.4@sha256:91472d72a626aec314220facd4419b1c7056ccd2d2c8bd72324064e8f7da0451
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_HOME: /tmp/cargo
+    steps:
+      - name: Checkout repository
+        uses: ${{ needs.prepare.outputs.ci_kit_url }}/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Publish crate to crates.io (when CARGO_REGISTRY_TOKEN is configured)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN not configured; skipping crates.io publish."
+            exit 0
+          fi
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -A 'convexio-ci/1.0' "https://crates.io/api/v1/crates/typst-layout-lint/${VERSION}" || true)"
+          if [ "$code" = "200" ]; then
+            echo "typst-layout-lint ${VERSION} is already published on crates.io."
+            exit 0
+          fi
+          cargo publish --locked

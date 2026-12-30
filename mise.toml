@@ -1,0 +1,21 @@
+[tools]
+"aqua:EmbarkStudios/cargo-deny" = "0.20.2"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.149"
+
+[tasks.lint]
+description = "Format, clippy, supply-chain, and public-hygiene checks"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --all-targets --locked -- -D warnings",
+  "cargo deny check",
+  "bash scripts/check-public-hygiene.sh",
+]
+
+[tasks.test]
+description = "Run unit tests via cargo-nextest"
+run = "cargo nextest run --locked"
+
+[tasks.check]
+description = "Full local CI parity check"
+depends = ["lint", "test"]
+run = "cargo package --locked --list --allow-dirty >/dev/null"
