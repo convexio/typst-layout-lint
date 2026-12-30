@@ -11,6 +11,8 @@
 //! - Collapsed / starved narrow table columns
 //! - Bloated `auto` columns starving sibling `fr` prose columns
 //! - Geometrically imbalanced table columns (wide shallow column next to narrow wrapping prose)
+//! - Cramped vertical spacing across grid/table rows, list/enum items, or wrapped lines
+//! - Spacing hierarchy inversions (inter-row or inter-item gaps tighter than intra-cell/intra-item line leading)
 //!
 //! Every finding carries exact source [`typst::syntax::Span`]s so diagnostics
 //! render with file, line, column, and code context via `typst-kit`.

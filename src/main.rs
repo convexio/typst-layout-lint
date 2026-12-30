@@ -102,6 +102,14 @@ struct Cli {
     #[arg(long, default_value_t = 1.5)]
     max_imbalance_width_ratio: f64,
 
+    /// Minimum baseline-to-baseline step as a multiple of font size before flagging cramped vertical spacing.
+    #[arg(long, default_value_t = 1.12)]
+    min_line_step_ratio: f64,
+
+    /// Tolerance in points below intra-cell/intra-item line spacing before flagging spacing hierarchy inversion.
+    #[arg(long, default_value_t = 0.5)]
+    hierarchy_tolerance: f64,
+
     /// Disable specific checks (repeatable).
     #[arg(long = "disable", value_enum)]
     disabled: Vec<CliCheckKind>,
@@ -129,6 +137,8 @@ enum CliCheckKind {
     ColumnImbalance,
     OrphanHeading,
     BlankPage,
+    CrampedVerticalSpacing,
+    SpacingHierarchyInversion,
 }
 
 impl From<CliCheckKind> for CheckKind {
@@ -143,6 +153,8 @@ impl From<CliCheckKind> for CheckKind {
             CliCheckKind::ColumnImbalance => CheckKind::ColumnImbalance,
             CliCheckKind::OrphanHeading => CheckKind::OrphanHeading,
             CliCheckKind::BlankPage => CheckKind::BlankPage,
+            CliCheckKind::CrampedVerticalSpacing => CheckKind::CrampedVerticalSpacing,
+            CliCheckKind::SpacingHierarchyInversion => CheckKind::SpacingHierarchyInversion,
         }
     }
 }
@@ -199,6 +211,8 @@ fn main() -> ExitCode {
         min_starved_fr_width_pt: cli.min_starved_fr_width,
         min_imbalance_prose_lines: cli.min_imbalance_prose_lines,
         max_imbalance_width_ratio: cli.max_imbalance_width_ratio,
+        min_line_step_ratio: cli.min_line_step_ratio,
+        hierarchy_tolerance_pt: cli.hierarchy_tolerance,
         ..LintConfig::default()
     };
     for disabled in &cli.disabled {
