@@ -1,3 +1,4 @@
+# repo-lint: allow-publish (public Apache-2.0 crate published to crates.io)
 [package]
 name = "typst-layout-lint"
 version = "0.1.0"
