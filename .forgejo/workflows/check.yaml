@@ -39,10 +39,22 @@ jobs:
           echo "ci_kit_url=${ci_kit_url}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
-        uses: ${{ steps.endpoints.outputs.ci_kit_url }}/actions/git-checkout@v1
-        with:
-          token: ${{ github.token }}
-          fetch_depth: "1"
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ ! -d .git ]; then
+            git init -q .
+          fi
+          if git remote get-url origin >/dev/null 2>&1; then
+            git remote set-url origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          else
+            git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          fi
+          auth="$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=Authorization: Basic ${auth}" \
+            fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout -q --force FETCH_HEAD
 
       - name: Check public repository hygiene
         run: bash scripts/check-public-hygiene.sh
