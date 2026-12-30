@@ -7,8 +7,8 @@ use typst::diag::SourceDiagnostic;
 use typst::foundations::{Smart, StyleChain};
 use typst::introspection::{Location, Tag};
 use typst::layout::{Frame, FrameItem, GridCell, GridElem, Point, Size, Sizing, Transform};
-use typst::model::{HeadingElem, TableCell, TableElem};
-use typst::pdf::{ArtifactElem, ArtifactKind};
+use typst::model::{EnumElem, HeadingElem, ListElem, TableCell, TableElem};
+use typst::pdf::{ArtifactElem, ArtifactKind, PdfMarkerTag, PdfMarkerTagKind};
 use typst::syntax::Span;
 use typst::text::TextItem;
 use typst::utils::Numeric;
@@ -37,6 +37,10 @@ pub enum CheckKind {
     OrphanHeading,
     /// A page has no visible body text or images (e.g. stray pagebreak).
     BlankPage,
+    /// Vertically stacked rows, list items, or wrapped lines have cramped baseline-to-baseline spacing.
+    CrampedVerticalSpacing,
+    /// Inter-row or inter-item vertical spacing is tighter than intra-cell / intra-item line spacing.
+    SpacingHierarchyInversion,
 }
 
 /// Configuration knobs for [`analyze_document`].
@@ -70,6 +74,12 @@ pub struct LintConfig {
     /// Maximum width ratio (`shallow_col_width / prose_col_width`) allowed when a shallow column
     /// (<= 2 lines) sits alongside a deeply wrapping prose column.
     pub max_imbalance_width_ratio: f64,
+    /// Minimum baseline-to-baseline step as a multiple of font size (`step / avg_font_size`)
+    /// before flagging `CrampedVerticalSpacing` across rows, list items, or wrapped lines.
+    pub min_line_step_ratio: f64,
+    /// Tolerance in points below observed intra-cell / intra-item line spacing before flagging
+    /// `SpacingHierarchyInversion`.
+    pub hierarchy_tolerance_pt: f64,
     /// Set of disabled checks.
     pub disabled: HashSet<CheckKind>,
 }
@@ -89,6 +99,8 @@ impl Default for LintConfig {
             min_starved_fr_width_pt: 150.0,
             min_imbalance_prose_lines: 8,
             max_imbalance_width_ratio: 1.5,
+            min_line_step_ratio: 1.12,
+            hierarchy_tolerance_pt: 0.5,
             disabled: HashSet::new(),
         }
     }
@@ -162,10 +174,17 @@ struct CellId(usize);
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 struct HeadingId(usize);
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+struct ListId(usize);
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+struct ListItemId(usize);
+
 #[derive(Debug, Clone)]
 struct TextBox {
     rect: Rect2D,
     baseline_y: f64,
+    font_size_pt: f64,
     text: EcoString,
     span: Span,
     cell_id: Option<CellId>,
@@ -201,6 +220,7 @@ struct VStroke {
 struct TableRecord {
     id: TableId,
     is_grid: bool,
+    is_artifact: bool,
     location: Option<Location>,
     span: Span,
     columns: Vec<Sizing>,
@@ -220,6 +240,7 @@ struct CellRecord {
     col: usize,
     row: usize,
     colspan: usize,
+    rowspan: usize,
     origin_x: f64,
     span: Span,
     is_repeated: bool,
@@ -232,8 +253,25 @@ struct CellTemplate {
     col: usize,
     row: usize,
     colspan: usize,
+    rowspan: usize,
     span: Span,
     is_repeated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ListRecord {
+    is_enum: bool,
+    is_artifact: bool,
+    span: Span,
+    table_depth: usize,
+    items: Vec<ListItemId>,
+}
+
+#[derive(Debug, Clone)]
+struct ListItemRecord {
+    list_id: ListId,
+    span: Span,
+    text_indices: Vec<usize>,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -281,6 +319,9 @@ struct DocContext {
     /// Currently open non-artifact `TableElem`/`GridElem` locations that started on an
     /// earlier page and have not yet emitted `Tag::End(loc)`.
     open_tables: Vec<Location>,
+    list_is_enum: HashMap<Location, bool>,
+    list_span: HashMap<Location, Span>,
+    open_lists: Vec<Location>,
     cell_meta: HashMap<Location, CellTemplate>,
     tables: HashMap<TableKey, DocTableStats>,
     table_order: Vec<TableKey>,
@@ -305,6 +346,8 @@ struct PageExtractor {
     tables: Vec<TableRecord>,
     cells: Vec<CellRecord>,
     headings: Vec<HeadingRecord>,
+    lists: Vec<ListRecord>,
+    list_items: Vec<ListItemRecord>,
     texts: Vec<TextBox>,
     images: Vec<ImageBox>,
     vstrokes: Vec<VStroke>,
@@ -313,6 +356,8 @@ struct PageExtractor {
     table_stack: Vec<(Option<Location>, TableId)>,
     cell_stack: Vec<(Option<Location>, CellId)>,
     heading_stack: Vec<(Option<Location>, HeadingId)>,
+    list_stack: Vec<(Option<Location>, ListId)>,
+    list_item_stack: Vec<(Option<Location>, ListItemId)>,
     artifact_depth: usize,
     loc_to_table: HashMap<Location, TableId>,
     loc_to_cell: HashMap<Location, CellId>,
@@ -326,12 +371,16 @@ impl PageExtractor {
             tables: Vec::new(),
             cells: Vec::new(),
             headings: Vec::new(),
+            lists: Vec::new(),
+            list_items: Vec::new(),
             texts: Vec::new(),
             images: Vec::new(),
             vstrokes: Vec::new(),
             table_stack: Vec::new(),
             cell_stack: Vec::new(),
             heading_stack: Vec::new(),
+            list_stack: Vec::new(),
+            list_item_stack: Vec::new(),
             artifact_depth: 0,
             loc_to_table: HashMap::new(),
             loc_to_cell: HashMap::new(),
@@ -350,11 +399,26 @@ impl PageExtractor {
         self.heading_stack.last().map(|(_, id)| *id)
     }
 
+    fn current_list(&self) -> Option<ListId> {
+        self.list_stack.last().map(|(_, id)| *id)
+    }
+
+    fn current_list_item(&self) -> Option<ListItemId> {
+        self.list_item_stack.last().map(|(_, id)| *id)
+    }
+
+    fn alloc_list(&mut self, is_enum: bool, span: Span) -> ListId {
+        let id = ListId(self.lists.len());
+        self.lists.push(ListRecord { is_enum, is_artifact: self.artifact_depth > 0, span, table_depth: self.table_stack.len(), items: Vec::new() });
+        id
+    }
+
     fn alloc_table(&mut self, is_grid: bool, frame_rect: Option<Rect2D>, location: Option<Location>, span: Span, columns: Vec<Sizing>) -> TableId {
         let id = TableId(self.tables.len());
         self.tables.push(TableRecord {
             id,
             is_grid,
+            is_artifact: self.artifact_depth > 0,
             location,
             span,
             columns,
@@ -412,9 +476,10 @@ impl PageExtractor {
                         Smart::Auto => 0,
                     };
                     let colspan = cell.colspan.get(default_styles).get();
+                    let rowspan = cell.rowspan.get(default_styles).get();
                     let is_repeated = cell.is_repeated.get(default_styles);
                     let origin = Point::zero().transform(item_ts);
-                    let cid = self.push_cell(tid, col, row, colspan, origin, elem.span(), is_repeated, elem.location());
+                    let cid = self.push_cell(tid, col, row, colspan, rowspan, origin, elem.span(), is_repeated, elem.location());
                     self.cell_stack.push((elem.location(), cid));
                     return;
                 }
@@ -433,10 +498,35 @@ impl PageExtractor {
                             Smart::Auto => 0,
                         };
                         let colspan = cell.colspan.get(default_styles).get();
+                        let rowspan = cell.rowspan.get(default_styles).get();
                         let is_repeated = cell.is_repeated.get(default_styles);
                         let origin = Point::zero().transform(item_ts);
-                        let cid = self.push_cell(tid, col, row, colspan, origin, elem.span(), is_repeated, elem.location());
+                        let cid = self.push_cell(tid, col, row, colspan, rowspan, origin, elem.span(), is_repeated, elem.location());
                         self.cell_stack.push((elem.location(), cid));
+                    }
+                    return;
+                }
+
+                if elem.to_packed::<ListElem>().is_some() {
+                    let lid = self.alloc_list(false, elem.span());
+                    self.list_stack.push((elem.location(), lid));
+                    return;
+                }
+
+                if elem.to_packed::<EnumElem>().is_some() {
+                    let lid = self.alloc_list(true, elem.span());
+                    self.list_stack.push((elem.location(), lid));
+                    return;
+                }
+
+                if let Some(marker) = elem.to_packed::<PdfMarkerTag>()
+                    && matches!(marker.kind, PdfMarkerTagKind::ListItemBody)
+                {
+                    if let Some(lid) = self.current_list() {
+                        let liid = ListItemId(self.list_items.len());
+                        self.list_items.push(ListItemRecord { list_id: lid, span: elem.span(), text_indices: Vec::new() });
+                        self.lists[lid.0].items.push(liid);
+                        self.list_item_stack.push((elem.location(), liid));
                     }
                     return;
                 }
@@ -450,6 +540,12 @@ impl PageExtractor {
             Tag::End(loc, _, _) => {
                 if let Some(pos) = self.heading_stack.iter().rposition(|(l, _)| l.as_ref() == Some(loc)) {
                     self.heading_stack.remove(pos);
+                }
+                if let Some(pos) = self.list_item_stack.iter().rposition(|(l, _)| l.as_ref() == Some(loc)) {
+                    self.list_item_stack.remove(pos);
+                }
+                if let Some(pos) = self.list_stack.iter().rposition(|(l, _)| l.as_ref() == Some(loc)) {
+                    self.list_stack.remove(pos);
                 }
                 if let Some(pos) = self.cell_stack.iter().rposition(|(l, _)| l.as_ref() == Some(loc)) {
                     self.cell_stack.remove(pos);
@@ -468,13 +564,25 @@ impl PageExtractor {
         col: usize,
         row: usize,
         colspan: usize,
+        rowspan: usize,
         origin: Point,
         span: Span,
         is_repeated: bool,
         loc: Option<Location>,
     ) -> CellId {
         let id = CellId(self.cells.len());
-        self.cells.push(CellRecord { table_id, location: loc, col, row, colspan, origin_x: origin.x.to_pt(), span, is_repeated, text_indices: Vec::new() });
+        self.cells.push(CellRecord {
+            table_id,
+            location: loc,
+            col,
+            row,
+            colspan,
+            rowspan,
+            origin_x: origin.x.to_pt(),
+            span,
+            is_repeated,
+            text_indices: Vec::new(),
+        });
         let table = &mut self.tables[table_id.0];
         table.col_starts.entry(col).or_default().push(origin.x.to_pt());
         table.cells.push(id);
@@ -511,6 +619,7 @@ impl PageExtractor {
         }
 
         let baseline_y = Point::zero().transform(ts).y.to_pt();
+        let font_size_pt = text.size.to_pt();
         let glyph_span = text.glyphs.iter().map(|g| g.span.0).find(|s| !s.is_detached()).unwrap_or_else(Span::detached);
         let cell_id = self.current_cell();
         let span = if !glyph_span.is_detached() { glyph_span } else { cell_id.map(|cid| self.cells[cid.0].span).unwrap_or_else(Span::detached) };
@@ -522,6 +631,7 @@ impl PageExtractor {
         self.texts.push(TextBox {
             rect: Rect2D { x0, y0, x1, y1 },
             baseline_y,
+            font_size_pt,
             text: text.text.clone(),
             span,
             cell_id,
@@ -536,6 +646,12 @@ impl PageExtractor {
         }
         if let Some(hid) = heading_id {
             self.headings[hid.0].text_indices.push(idx);
+        }
+        if let (Some(lid), Some(liid)) = (self.current_list(), self.current_list_item())
+            && self.list_items[liid.0].list_id == lid
+            && self.table_stack.len() == self.lists[lid.0].table_depth
+        {
+            self.list_items[liid.0].text_indices.push(idx);
         }
     }
 
@@ -592,7 +708,7 @@ fn group_starts_with_artifact(frame: &Frame) -> bool {
             && let Some(artifact) = elem.to_packed::<ArtifactElem>()
         {
             let kind = artifact.kind.get(Default::default());
-            if matches!(kind, ArtifactKind::Header | ArtifactKind::Footer | ArtifactKind::Watermark | ArtifactKind::PageNumber) {
+            if matches!(kind, ArtifactKind::Header | ArtifactKind::Footer | ArtifactKind::Watermark | ArtifactKind::PageNumber | ArtifactKind::Background) {
                 return true;
             }
         }
@@ -628,8 +744,15 @@ impl ArtifactTracker {
     fn on_start(&mut self, elem: &typst::foundations::Content) {
         if let Some(artifact) = elem.to_packed::<ArtifactElem>() {
             let kind = artifact.kind.get(Default::default());
-            if matches!(kind, ArtifactKind::Header | ArtifactKind::Footer | ArtifactKind::Watermark | ArtifactKind::PageNumber | ArtifactKind::LineNumber)
-                && let Some(loc) = elem.location()
+            if matches!(
+                kind,
+                ArtifactKind::Header
+                    | ArtifactKind::Footer
+                    | ArtifactKind::Watermark
+                    | ArtifactKind::PageNumber
+                    | ArtifactKind::LineNumber
+                    | ArtifactKind::Background
+            ) && let Some(loc) = elem.location()
             {
                 self.stack.push(loc);
             }
@@ -683,7 +806,7 @@ fn analyze_page(page: &Page, page_no: usize, config: &LintConfig, doc_ctx: &mut 
             let mut overflowing_lines: Vec<(f64, usize, f64, &'static str)> = Vec::new();
             for &ti in &cell.text_indices {
                 let tb = &extractor.texts[ti];
-                if tb.clipped || tb.rotated {
+                if tb.clipped || tb.rotated || tb.text.as_str() == "\u{00AD}" {
                     continue;
                 }
                 let right_excess = tb.rect.x1 - cell_right;
@@ -1103,27 +1226,462 @@ fn analyze_page(page: &Page, page_no: usize, config: &LintConfig, doc_ctx: &mut 
             });
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 8. Vertical spacing checks: cramped lines/rows/items & hierarchy inversion
+    // -------------------------------------------------------------------------
+    analyze_page_vertical_spacing(&extractor, page_no, config, findings);
+}
+
+#[derive(Debug, Clone)]
+struct VisualLine {
+    baseline_y: f64,
+    font_size_pt: f64,
+    x0: f64,
+    x1: f64,
+    primary_width: f64,
+    span: Span,
+    snippet: String,
+}
+
+fn extract_visual_lines(texts: &[TextBox], indices: &[usize]) -> Vec<VisualLine> {
+    let mut eligible: Vec<&TextBox> = indices
+        .iter()
+        .map(|&i| &texts[i])
+        .filter(|tb| !tb.clipped && !tb.rotated && !tb.is_artifact && tb.text.as_str() != "\u{00AD}" && tb.font_size_pt > 0.5)
+        .collect();
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+    eligible.sort_by(|a, b| a.baseline_y.total_cmp(&b.baseline_y).then_with(|| a.rect.x0.total_cmp(&b.rect.x0)));
+
+    let mut lines: Vec<VisualLine> = Vec::new();
+    for tb in eligible {
+        let w = tb.rect.width();
+        let cluster_tol = (0.35 * tb.font_size_pt).max(2.0);
+        if let Some(last) = lines.last_mut()
+            && (tb.baseline_y - last.baseline_y).abs() <= cluster_tol.max(0.35 * last.font_size_pt)
+        {
+            last.x0 = last.x0.min(tb.rect.x0);
+            last.x1 = last.x1.max(tb.rect.x1);
+            if w > last.primary_width {
+                last.baseline_y = tb.baseline_y;
+                last.font_size_pt = tb.font_size_pt;
+                last.primary_width = w;
+                if !tb.span.is_detached() {
+                    last.span = tb.span;
+                }
+            } else if last.span.is_detached() && !tb.span.is_detached() {
+                last.span = tb.span;
+            }
+            if last.snippet.len() < 48 {
+                if !last.snippet.is_empty() {
+                    last.snippet.push(' ');
+                }
+                last.snippet.push_str(tb.text.trim());
+            }
+        } else {
+            lines.push(VisualLine {
+                baseline_y: tb.baseline_y,
+                font_size_pt: tb.font_size_pt,
+                x0: tb.rect.x0,
+                x1: tb.rect.x1,
+                primary_width: w,
+                span: tb.span,
+                snippet: tb.text.trim().to_string(),
+            });
+        }
+    }
+    lines
+}
+
+fn font_sizes_comparable(a: f64, b: f64, max_ratio: f64) -> bool {
+    let lo = a.min(b);
+    let hi = a.max(b);
+    lo > 0.5 && (hi / lo) <= max_ratio
+}
+
+fn median_f64(mut vals: Vec<f64>) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    Some(vals[vals.len() / 2])
+}
+
+fn analyze_page_vertical_spacing(extractor: &PageExtractor, page_no: usize, config: &LintConfig, findings: &mut Vec<Finding>) {
+    let check_cramped = config.is_enabled(CheckKind::CrampedVerticalSpacing);
+    let check_hierarchy = config.is_enabled(CheckKind::SpacingHierarchyInversion);
+    if !check_cramped && !check_hierarchy {
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // 8a. Grids and tables: row-to-row spacing & intra-cell vs inter-row hierarchy
+    // -------------------------------------------------------------------------
+    for table in &extractor.tables {
+        if table.is_artifact || table.cells.is_empty() {
+            continue;
+        }
+        let kind_label = if table.is_grid { "grid" } else { "table" };
+
+        // Per-row summary of non-repeated single-rowspan cells:
+        // (first_line, last_line, cell_span) per row.
+        struct RowLines {
+            first: VisualLine,
+            last: VisualLine,
+            span: Span,
+        }
+
+        let mut rows: BTreeMap<usize, RowLines> = BTreeMap::new();
+        let mut intra_steps_by_em: Vec<(f64, f64)> = Vec::new();
+        let mut worst_intra_cramp: Option<(f64, f64, f64, Span, String)> = None;
+
+        for &cid in &table.cells {
+            let cell = &extractor.cells[cid.0];
+            if cell.is_repeated || cell.rowspan != 1 || cell.text_indices.is_empty() {
+                continue;
+            }
+            let lines = extract_visual_lines(&extractor.texts, &cell.text_indices);
+            if lines.is_empty() {
+                continue;
+            }
+
+            // Collect intra-cell line steps for wrapped cells.
+            for pair in lines.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                let step = b.baseline_y - a.baseline_y;
+                if step <= 0.5 || !font_sizes_comparable(a.font_size_pt, b.font_size_pt, 1.25) {
+                    continue;
+                }
+                let x_overlap = a.x1.min(b.x1) - a.x0.max(b.x0);
+                if x_overlap <= 0.0 {
+                    continue;
+                }
+                let avg_em = 0.5 * (a.font_size_pt + b.font_size_pt);
+                intra_steps_by_em.push((avg_em, step));
+                let ratio = step / avg_em;
+                if check_cramped && ratio < config.min_line_step_ratio {
+                    let span = if !b.span.is_detached() { b.span } else { cell.span };
+                    if worst_intra_cramp.as_ref().is_none_or(|cur| ratio < cur.0) {
+                        worst_intra_cramp = Some((ratio, step, avg_em, span, truncate_snippet(&b.snippet, 32)));
+                    }
+                }
+            }
+
+            let first = lines.first().expect("non-empty").clone();
+            let last = lines.last().expect("non-empty").clone();
+            let cell_span = if !first.span.is_detached() { first.span } else { cell.span };
+            rows.entry(cell.row)
+                .and_modify(|entry| {
+                    if first.baseline_y < entry.first.baseline_y {
+                        entry.first = first.clone();
+                    }
+                    if last.baseline_y > entry.last.baseline_y {
+                        entry.last = last.clone();
+                    }
+                })
+                .or_insert(RowLines { first, last, span: cell_span });
+        }
+
+        if let Some((ratio, step, avg_em, span, snippet)) = worst_intra_cramp {
+            let primary_span = if !span.is_detached() { span } else { table.span };
+            findings.push(Finding {
+                check: CheckKind::CrampedVerticalSpacing,
+                page: page_no,
+                span: primary_span,
+                secondary_span: (!table.span.is_detached() && table.span != primary_span).then_some(table.span),
+                secondary_label: Some(format!("{kind_label} declared here")),
+                message: format!(
+                    "cramped line spacing inside {kind_label} cell (\"{snippet}\"): {:.1}pt baseline step at {:.1}pt text ({:.2}× em < {:.2}×)",
+                    step, avg_em, ratio, config.min_line_step_ratio,
+                ),
+                hint: Some("increase `#set par(leading: ...)` so wrapped lines have comfortable descender/ascender clearance".into()),
+            });
+        }
+
+        let row_entries: Vec<(usize, &RowLines)> = rows.iter().map(|(&r, rl)| (r, rl)).collect();
+        let mut worst_row_cramp: Option<(f64, usize, usize, f64, f64, Span, String)> = None;
+        let mut cramped_row_pairs = 0usize;
+        let mut worst_row_inv: Option<(f64, usize, usize, f64, f64, Span, String)> = None;
+        let mut inverted_row_pairs = 0usize;
+
+        for pair in row_entries.windows(2) {
+            let ((r1, prev), (r2, next)) = (pair[0], pair[1]);
+            if r2 != r1 + 1 {
+                continue;
+            }
+            let step = next.first.baseline_y - prev.last.baseline_y;
+            if step <= 0.5 || !font_sizes_comparable(prev.last.font_size_pt, next.first.font_size_pt, 1.35) {
+                continue;
+            }
+            let avg_em = 0.5 * (prev.last.font_size_pt + next.first.font_size_pt);
+            let ratio = step / avg_em;
+            let row_span = if !next.first.span.is_detached() { next.first.span } else { next.span };
+            let snippet = truncate_snippet(&next.first.snippet, 32);
+
+            if check_cramped && ratio < config.min_line_step_ratio {
+                cramped_row_pairs += 1;
+                if worst_row_cramp.as_ref().is_none_or(|cur| ratio < cur.0) {
+                    worst_row_cramp = Some((ratio, r1, r2, step, avg_em, row_span, snippet.clone()));
+                }
+            }
+
+            if check_hierarchy {
+                let matching_intra: Vec<f64> = intra_steps_by_em.iter().filter(|&&(em, _)| font_sizes_comparable(em, avg_em, 1.15)).map(|&(_, s)| s).collect();
+                if let Some(intra_step) = median_f64(matching_intra)
+                    && step < intra_step - config.hierarchy_tolerance_pt
+                {
+                    let deficit = intra_step - step;
+                    inverted_row_pairs += 1;
+                    if worst_row_inv.as_ref().is_none_or(|cur| deficit > cur.0) {
+                        worst_row_inv = Some((deficit, r1, r2, step, intra_step, row_span, snippet));
+                    }
+                }
+            }
+        }
+
+        if let Some((ratio, r1, r2, step, avg_em, row_span, snippet)) = worst_row_cramp {
+            let primary_span = if !row_span.is_detached() { row_span } else { table.span };
+            let extra = cramped_row_pairs.saturating_sub(1);
+            let extra_suffix = if extra > 0 { format!(" (+{extra} more cramped row gap(s))") } else { String::new() };
+            findings.push(Finding {
+                check: CheckKind::CrampedVerticalSpacing,
+                page: page_no,
+                span: primary_span,
+                secondary_span: (!table.span.is_detached() && table.span != primary_span).then_some(table.span),
+                secondary_label: Some(format!("{kind_label} declared here")),
+                message: format!(
+                    "cramped {kind_label} row spacing between rows {} and {} (\"{snippet}\"): {:.1}pt baseline step at {:.1}pt text ({:.2}× em < {:.2}×){extra_suffix}",
+                    r1 + 1,
+                    r2 + 1,
+                    step,
+                    avg_em,
+                    ratio,
+                    config.min_line_step_ratio,
+                ),
+                hint: Some("increase `row-gutter` (e.g. `0.65em`–`0.75em` on `#grid`) or vertical cell `inset` so adjacent rows do not collide".into()),
+            });
+        }
+
+        if let Some((_deficit, r1, r2, step, intra_step, row_span, snippet)) = worst_row_inv {
+            let primary_span = if !row_span.is_detached() { row_span } else { table.span };
+            let extra = inverted_row_pairs.saturating_sub(1);
+            let extra_suffix = if extra > 0 { format!(" (+{extra} more inverted row gap(s))") } else { String::new() };
+            findings.push(Finding {
+                check: CheckKind::SpacingHierarchyInversion,
+                page: page_no,
+                span: primary_span,
+                secondary_span: (!table.span.is_detached() && table.span != primary_span).then_some(table.span),
+                secondary_label: Some(format!("{kind_label} declared here")),
+                message: format!(
+                    "{kind_label} row spacing between rows {} and {} (\"{snippet}\", {:.1}pt) is tighter than intra-cell line spacing ({:.1}pt){extra_suffix}",
+                    r1 + 1,
+                    r2 + 1,
+                    step,
+                    intra_step,
+                ),
+                hint: Some(
+                    "set `row-gutter` >= `par.leading` (or add vertical cell `inset`) so separate rows are visually clearer than wrapped lines within a cell"
+                        .into(),
+                ),
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8b. Lists and enumerations: item-to-item spacing & intra-item hierarchy
+    // -------------------------------------------------------------------------
+    for list in &extractor.lists {
+        if list.is_artifact || list.items.is_empty() {
+            continue;
+        }
+        let kind_label = if list.is_enum { "enum" } else { "list" };
+
+        let mut item_lines: Vec<(usize, Vec<VisualLine>, Span)> = Vec::new();
+        let mut intra_steps_by_em: Vec<(f64, f64)> = Vec::new();
+        let mut worst_intra_cramp: Option<(f64, f64, f64, Span, String)> = None;
+
+        for (idx, &liid) in list.items.iter().enumerate() {
+            let item = &extractor.list_items[liid.0];
+            let lines = extract_visual_lines(&extractor.texts, &item.text_indices);
+            if lines.is_empty() {
+                continue;
+            }
+            for pair in lines.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                let step = b.baseline_y - a.baseline_y;
+                if step <= 0.5 || !font_sizes_comparable(a.font_size_pt, b.font_size_pt, 1.25) {
+                    continue;
+                }
+                let x_overlap = a.x1.min(b.x1) - a.x0.max(b.x0);
+                if x_overlap <= 0.0 {
+                    continue;
+                }
+                let avg_em = 0.5 * (a.font_size_pt + b.font_size_pt);
+                intra_steps_by_em.push((avg_em, step));
+                let ratio = step / avg_em;
+                if check_cramped && ratio < config.min_line_step_ratio {
+                    let span = if !b.span.is_detached() { b.span } else { item.span };
+                    if worst_intra_cramp.as_ref().is_none_or(|cur| ratio < cur.0) {
+                        worst_intra_cramp = Some((ratio, step, avg_em, span, truncate_snippet(&b.snippet, 32)));
+                    }
+                }
+            }
+            item_lines.push((idx, lines, item.span));
+        }
+
+        if let Some((ratio, step, avg_em, span, snippet)) = worst_intra_cramp {
+            let primary_span = if !span.is_detached() { span } else { list.span };
+            findings.push(Finding {
+                check: CheckKind::CrampedVerticalSpacing,
+                page: page_no,
+                span: primary_span,
+                secondary_span: (!list.span.is_detached() && list.span != primary_span).then_some(list.span),
+                secondary_label: Some(format!("{kind_label} declared here")),
+                message: format!(
+                    "cramped line spacing inside {kind_label} item (\"{snippet}\"): {:.1}pt baseline step at {:.1}pt text ({:.2}× em < {:.2}×)",
+                    step, avg_em, ratio, config.min_line_step_ratio,
+                ),
+                hint: Some("increase `#set par(leading: ...)` so wrapped lines have comfortable vertical clearance".into()),
+            });
+        }
+
+        let mut worst_item_cramp: Option<(f64, usize, usize, f64, f64, Span, String)> = None;
+        let mut cramped_item_pairs = 0usize;
+        let mut worst_item_inv: Option<(f64, usize, usize, f64, f64, Span, String)> = None;
+        let mut inverted_item_pairs = 0usize;
+
+        for pair in item_lines.windows(2) {
+            let ((i1, prev_lines, _), (i2, next_lines, next_item_span)) = (&pair[0], &pair[1]);
+            let prev = prev_lines.last().expect("non-empty");
+            let next = next_lines.first().expect("non-empty");
+            let step = next.baseline_y - prev.baseline_y;
+            if step <= 0.5 || !font_sizes_comparable(prev.font_size_pt, next.font_size_pt, 1.35) {
+                continue;
+            }
+            let avg_em = 0.5 * (prev.font_size_pt + next.font_size_pt);
+            let ratio = step / avg_em;
+            let span = if !next.span.is_detached() { next.span } else { *next_item_span };
+            let snippet = truncate_snippet(&next.snippet, 32);
+
+            if check_cramped && ratio < config.min_line_step_ratio {
+                cramped_item_pairs += 1;
+                if worst_item_cramp.as_ref().is_none_or(|cur| ratio < cur.0) {
+                    worst_item_cramp = Some((ratio, *i1, *i2, step, avg_em, span, snippet.clone()));
+                }
+            }
+
+            if check_hierarchy {
+                let matching_intra: Vec<f64> = intra_steps_by_em.iter().filter(|&&(em, _)| font_sizes_comparable(em, avg_em, 1.15)).map(|&(_, s)| s).collect();
+                if let Some(intra_step) = median_f64(matching_intra)
+                    && step < intra_step - config.hierarchy_tolerance_pt
+                {
+                    let deficit = intra_step - step;
+                    inverted_item_pairs += 1;
+                    if worst_item_inv.as_ref().is_none_or(|cur| deficit > cur.0) {
+                        worst_item_inv = Some((deficit, *i1, *i2, step, intra_step, span, snippet));
+                    }
+                }
+            }
+        }
+
+        if let Some((ratio, i1, i2, step, avg_em, span, snippet)) = worst_item_cramp {
+            let primary_span = if !span.is_detached() { span } else { list.span };
+            let extra = cramped_item_pairs.saturating_sub(1);
+            let extra_suffix = if extra > 0 { format!(" (+{extra} more cramped item gap(s))") } else { String::new() };
+            findings.push(Finding {
+                check: CheckKind::CrampedVerticalSpacing,
+                page: page_no,
+                span: primary_span,
+                secondary_span: (!list.span.is_detached() && list.span != primary_span).then_some(list.span),
+                secondary_label: Some(format!("{kind_label} declared here")),
+                message: format!(
+                    "cramped {kind_label} item spacing between items {} and {} (\"{snippet}\"): {:.1}pt baseline step at {:.1}pt text ({:.2}× em < {:.2}×){extra_suffix}",
+                    i1 + 1,
+                    i2 + 1,
+                    step,
+                    avg_em,
+                    ratio,
+                    config.min_line_step_ratio,
+                ),
+                hint: Some(format!("increase `#set {kind_label}(spacing: ...)` or leave it `auto` so items stay comfortably separated")),
+            });
+        }
+
+        if let Some((_deficit, i1, i2, step, intra_step, span, snippet)) = worst_item_inv {
+            let primary_span = if !span.is_detached() { span } else { list.span };
+            let extra = inverted_item_pairs.saturating_sub(1);
+            let extra_suffix = if extra > 0 { format!(" (+{extra} more inverted item gap(s))") } else { String::new() };
+            findings.push(Finding {
+                check: CheckKind::SpacingHierarchyInversion,
+                page: page_no,
+                span: primary_span,
+                secondary_span: (!list.span.is_detached() && list.span != primary_span).then_some(list.span),
+                secondary_label: Some(format!("{kind_label} declared here")),
+                message: format!(
+                    "{kind_label} item spacing between items {} and {} (\"{snippet}\", {:.1}pt) is tighter than intra-item line spacing ({:.1}pt){extra_suffix}",
+                    i1 + 1,
+                    i2 + 1,
+                    step,
+                    intra_step,
+                ),
+                hint: Some(format!("remove tight `#set {kind_label}(spacing: ...)` overrides or keep `spacing` >= `par.leading`")),
+            });
+        }
+    }
+}
+
+fn group_starts_with_table_or_grid(frame: &Frame) -> bool {
+    for (_, item) in frame.items().take(3) {
+        if let FrameItem::Tag(Tag::Start(elem, _)) = item
+            && (elem.to_packed::<TableElem>().is_some() || elem.to_packed::<GridElem>().is_some())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Wrapper that walks the page while accurately tracking `ArtifactElem` scopes
 /// and preserving multi-page table/cell metadata via `doc_ctx`.
 fn extract_page_with_artifacts(page: &Page, extractor: &mut PageExtractor, artifacts: &mut ArtifactTracker, doc_ctx: &mut DocContext) {
-    // Identify inner page content area first (non-artifact top-level group frame).
+    // Identify inner page content area first: when Typst's page finalizer does not inline
+    // `inner` into `page.frame`, the body sits in a single non-artifact top-level group frame.
+    // When `inner` IS inlined (e.g. a page with no header/background/tags before body),
+    // body items appear directly inside `page.frame`, so we must not mistake a top-level
+    // `#grid` or `#block` group for the full page content area.
+    let mut non_artifact_groups: Vec<(Rect2D, bool)> = Vec::new();
+    let mut has_direct_non_artifact_content = false;
+    let mut top_artifacts = ArtifactTracker::new();
     for (pos, item) in page.frame.items() {
-        if let FrameItem::Group(group) = item
-            && !group_starts_with_artifact(&group.frame)
-            && pos.x.to_pt() >= 0.0
-            && pos.y.to_pt() >= 0.0
-            && group.frame.width().to_pt() > 0.0
-            && group.frame.height().to_pt() > 0.0
-            && (pos.x.to_pt() > 0.5 || pos.y.to_pt() > 0.5)
-        {
-            let rect = Rect2D { x0: pos.x.to_pt(), y0: pos.y.to_pt(), x1: (pos.x + group.frame.width()).to_pt(), y1: (pos.y + group.frame.height()).to_pt() };
-            let replace = extractor.inner_rect.is_none_or(|cur| rect.width() * (rect.y1 - rect.y0) > cur.width() * (cur.y1 - cur.y0));
-            if replace {
-                extractor.inner_rect = Some(rect);
+        match item {
+            FrameItem::Tag(Tag::Start(elem, _)) => top_artifacts.on_start(elem),
+            FrameItem::Tag(Tag::End(loc, _, _)) => top_artifacts.on_end(loc),
+            FrameItem::Group(group) => {
+                if !top_artifacts.is_active()
+                    && !group_starts_with_artifact(&group.frame)
+                    && pos.x.to_pt() >= 0.0
+                    && pos.y.to_pt() >= 0.0
+                    && group.frame.width().to_pt() > 0.0
+                    && group.frame.height().to_pt() > 0.0
+                    && (pos.x.to_pt() > 0.5 || pos.y.to_pt() > 0.5)
+                {
+                    let rect =
+                        Rect2D { x0: pos.x.to_pt(), y0: pos.y.to_pt(), x1: (pos.x + group.frame.width()).to_pt(), y1: (pos.y + group.frame.height()).to_pt() };
+                    non_artifact_groups.push((rect, group_starts_with_table_or_grid(&group.frame)));
+                }
             }
+            FrameItem::Text(_) | FrameItem::Image(..) | FrameItem::Shape(..) => {
+                if !top_artifacts.is_active() {
+                    has_direct_non_artifact_content = true;
+                }
+            }
+            FrameItem::Link(..) => {}
         }
+    }
+    if !has_direct_non_artifact_content && non_artifact_groups.len() == 1 && !non_artifact_groups[0].1 {
+        extractor.inner_rect = Some(non_artifact_groups[0].0);
     }
 
     // Rehydrate any multi-page tables/grids still open from previous pages so
@@ -1135,6 +1693,14 @@ fn extract_page_with_artifacts(page: &Page, extractor: &mut PageExtractor, artif
         let tid = extractor.alloc_table(is_grid, None, Some(loc), span, columns);
         extractor.loc_to_table.insert(loc, tid);
         extractor.table_stack.push((Some(loc), tid));
+    }
+
+    // Rehydrate any multi-page lists/enums still open from previous pages.
+    for &loc in &doc_ctx.open_lists {
+        let is_enum = doc_ctx.list_is_enum.get(&loc).copied().unwrap_or(false);
+        let span = doc_ctx.list_span.get(&loc).copied().unwrap_or_else(Span::detached);
+        let lid = extractor.alloc_list(is_enum, span);
+        extractor.list_stack.push((Some(loc), lid));
     }
 
     walk_frame_tracked(&page.frame, Transform::identity(), false, extractor, artifacts, doc_ctx);
@@ -1169,12 +1735,32 @@ fn walk_frame_tracked(frame: &Frame, ts: Transform, clipped: bool, extractor: &m
                                 if !artifacts.is_active() {
                                     doc_ctx.open_tables.push(loc);
                                 }
+                            } else if elem.to_packed::<ListElem>().is_some() {
+                                doc_ctx.list_is_enum.insert(loc, false);
+                                doc_ctx.list_span.insert(loc, elem.span());
+                                if !artifacts.is_active() {
+                                    doc_ctx.open_lists.push(loc);
+                                }
+                            } else if elem.to_packed::<EnumElem>().is_some() {
+                                doc_ctx.list_is_enum.insert(loc, true);
+                                doc_ctx.list_span.insert(loc, elem.span());
+                                if !artifacts.is_active() {
+                                    doc_ctx.open_lists.push(loc);
+                                }
                             } else if let Some(&cid) = extractor.loc_to_cell.get(&loc) {
                                 let c = &extractor.cells[cid.0];
                                 let table_loc = extractor.table_stack.last().and_then(|(tl, _)| *tl);
                                 doc_ctx.cell_meta.insert(
                                     loc,
-                                    CellTemplate { table_loc, col: c.col, row: c.row, colspan: c.colspan, span: c.span, is_repeated: c.is_repeated },
+                                    CellTemplate {
+                                        table_loc,
+                                        col: c.col,
+                                        row: c.row,
+                                        colspan: c.colspan,
+                                        rowspan: c.rowspan,
+                                        span: c.span,
+                                        is_repeated: c.is_repeated,
+                                    },
                                 );
                             }
                         }
@@ -1182,6 +1768,9 @@ fn walk_frame_tracked(frame: &Frame, ts: Transform, clipped: bool, extractor: &m
                     Tag::End(loc, _, _) => {
                         if let Some(pos) = doc_ctx.open_tables.iter().rposition(|l| l == loc) {
                             doc_ctx.open_tables.remove(pos);
+                        }
+                        if let Some(pos) = doc_ctx.open_lists.iter().rposition(|l| l == loc) {
+                            doc_ctx.open_lists.remove(pos);
                         }
                     }
                 }
@@ -1232,7 +1821,17 @@ fn walk_frame_tracked(frame: &Frame, ts: Transform, clipped: bool, extractor: &m
                             extractor.alloc_table(false, Some(frame_rect), None, Span::detached(), Vec::new())
                         };
                         let origin = Point::zero().transform(group_ts);
-                        let cid = extractor.push_cell(tid, tmpl.col, tmpl.row, tmpl.colspan, origin, tmpl.span, tmpl.is_repeated, Some(parent.location));
+                        let cid = extractor.push_cell(
+                            tid,
+                            tmpl.col,
+                            tmpl.row,
+                            tmpl.colspan,
+                            tmpl.rowspan,
+                            origin,
+                            tmpl.span,
+                            tmpl.is_repeated,
+                            Some(parent.location),
+                        );
                         extractor.cell_stack.push((Some(parent.location), cid));
                         pushed_parent_cell = true;
                     }
@@ -1988,5 +2587,121 @@ mod tests {
             "#,
         );
         assert!(findings.iter().any(|f| f.check == CheckKind::ColumnImbalance), "expected ColumnImbalance on lopsided fr table, got: {findings:#?}");
+    }
+
+    #[test]
+    fn no_false_margin_overflow_on_inlined_page_with_grid() {
+        let findings = lint_source(
+            r#"
+            #set page(paper: "a4", margin: (left: 25mm, right: 20mm, top: 20mm, bottom: 30mm))
+            #grid(
+              columns: (35mm, 1fr),
+              row-gutter: 7pt,
+              [*Entity:*], [Example Corp],
+              [*Date:*], [30 December 2026],
+            )
+            #v(4mm)
+            This body paragraph sits well below the metadata grid and well inside the page margins.
+            "#,
+        );
+        assert!(
+            findings.iter().all(|f| f.check != CheckKind::MarginOverflow),
+            "expected no false MarginOverflow when inner page frame is inlined, got: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn ignores_soft_hyphen_optical_overhang_in_cells() {
+        let findings = lint_source(
+            r#"
+            #set page(paper: "a4", margin: 20mm)
+            #set text(lang: "en", hyphenate: true)
+            #set par(justify: true)
+            #grid(
+              columns: (35mm, 1fr),
+              row-gutter: 7pt,
+              [*Summary:*],
+              [This organizational governance paragraph establishes comprehensive telecommunications infrastructure, internationalization standards, and documentation verification requirements across every department.],
+            )
+            "#,
+        );
+        assert!(
+            findings.iter().all(|f| f.check != CheckKind::CellOverflow),
+            "expected soft-hyphen optical overhang not to trigger CellOverflow, got: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn detects_cramped_grid_rows_and_hierarchy_inversion() {
+        let findings = lint_source(
+            r#"
+            #set page(paper: "a4", margin: 20mm)
+            #set text(9.2pt)
+            #set par(leading: 0.55em)
+            #grid(
+              columns: (38mm, 1fr),
+              row-gutter: 2.5pt,
+              [*Company:*], [Example Corp],
+              [*Registry:*], [Main Court, Reg 12345],
+              [*Shareholder:*],
+              [Holding Company Ltd, represented by its authorized managing director with full power of representation across all ordinary and extraordinary corporate resolutions.],
+              [*Date:*], [30 December 2026],
+            )
+            "#,
+        );
+        assert!(
+            findings.iter().any(|f| f.check == CheckKind::CrampedVerticalSpacing),
+            "expected CrampedVerticalSpacing on tight grid row-gutter, got: {findings:#?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.check == CheckKind::SpacingHierarchyInversion),
+            "expected SpacingHierarchyInversion when grid row-gutter < par.leading, got: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn detects_cramped_list_items_and_hierarchy_inversion() {
+        let findings = lint_source(
+            r#"
+            #set page(paper: "a4", margin: 20mm)
+            #set text(9.2pt)
+            #set par(leading: 0.55em)
+            #set list(spacing: 0.35em)
+            - *Limit:* up to 50,000 EUR revolving facility for short-term liquidity bridging;
+            - *Interest:* 2.00% per annum on drawn balances calculated daily;
+            - *Repayment:* voluntary prepayment permitted at any time without penalty, unsecured, with three months notice for the lender and one month notice for the borrower.
+            "#,
+        );
+        assert!(
+            findings.iter().any(|f| f.check == CheckKind::CrampedVerticalSpacing),
+            "expected CrampedVerticalSpacing on tight list spacing, got: {findings:#?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.check == CheckKind::SpacingHierarchyInversion),
+            "expected SpacingHierarchyInversion when list spacing < par.leading, got: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn allows_well_spaced_grid_and_default_list() {
+        let findings = lint_source(
+            r#"
+            #set page(paper: "a4", margin: 20mm)
+            #set text(10pt)
+            #set par(leading: 0.6em)
+            #grid(
+              columns: (38mm, 1fr),
+              row-gutter: 0.75em,
+              [*Company:*], [Example Corp],
+              [*Shareholder:*],
+              [Holding Company Ltd, represented by its authorized managing director with full power of representation across all corporate resolutions.],
+              [*Date:*], [30 December 2026],
+            )
+            #v(4mm)
+            - *Limit:* up to 50,000 EUR revolving facility for short-term liquidity bridging;
+            - *Repayment:* voluntary prepayment permitted at any time without penalty, unsecured, with three months notice for the lender and one month notice for the borrower.
+            "#,
+        );
+        assert!(findings.is_empty(), "expected 0 findings on well-spaced grid and default list, got: {findings:#?}");
     }
 }

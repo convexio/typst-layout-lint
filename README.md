@@ -17,6 +17,8 @@ Post-layout static/geometric linter for [Typst](https://typst.app/) documents.
 | `column-imbalance` | Wide shallow columns sitting next to narrow deeply wrapping prose columns. |
 | `orphan-heading` | Headings stranded near the bottom of a page without following body text. |
 | `blank-page` | Unexpected empty pages in the rendered document. |
+| `cramped-vertical-spacing` | Vertically stacked grid/table rows, list/enum items, or wrapped lines with cramped baseline-to-baseline spacing. |
+| `spacing-hierarchy-inversion` | Grid/table row spacing or list/enum item spacing tighter than intra-cell / intra-item line spacing. |
 
 ## Installation
 
