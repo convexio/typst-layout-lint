@@ -1,0 +1,10 @@
+# Repository paths requiring @enno approval.
+^Cargo\.(toml|lock)$ @enno
+^deny\.toml$ @enno
+^rust-toolchain\.toml$ @enno
+^mise\.toml$ @enno
+^hk\.pkl$ @enno
+^\.gitleaks\.toml$ @enno
+^\.forgejo/.* @enno
+^scripts/.* @enno
+^LICENSE$ @enno

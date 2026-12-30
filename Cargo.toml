@@ -1,0 +1,47 @@
+# repo-lint: allow-publish (public Apache-2.0 crate published to crates.io)
+[package]
+name = "typst-layout-lint"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+authors = ["Convexio GmbH"]
+description = "Post-layout static/geometric linter for Typst PagedDocument frames with source-mapped diagnostics"
+readme = "README.md"
+repository = "https://github.com/convexio/typst-layout-lint"
+keywords = ["typst", "linter", "layout", "pdf", "typography"]
+categories = ["command-line-utilities", "development-tools", "text-processing"]
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+dirs = "6"
+ecow = "0.2"
+pathdiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+typst = "0.15.1"
+typst-kit = { version = "0.15.1", default-features = false, features = [
+    "datetime",
+    "embedded-fonts",
+    "emit-diagnostics",
+    "scan-fonts",
+] }
+typst-layout = "0.15.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# Work around upstream typst-layout 0.15.1 debug-only panic ("bounded inline layout is incomplete")
+# in dev builds; release builds fall back to unbounded line breaking automatically.
+[profile.dev.package.typst-layout]
+debug-assertions = false
+
+[profile.release]
+strip = "symbols"
